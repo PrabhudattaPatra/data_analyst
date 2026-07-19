@@ -1,0 +1,14 @@
+deepagents
+langchain
+ipykernel
+dotenv
+langchain-daytona
+langchain_quickjs
+streamlit
+langchain-daytona-data-analysis
+langgraph 
+langchain-core
+langsmith-fetch
+langchain-fireworks
+langchain-groq
+fastapi
