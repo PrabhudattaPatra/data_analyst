@@ -119,6 +119,23 @@ class AgentAPI:
         )
         return self._json(response)
 
+    def get_analysis_file(
+        self,
+        *,
+        run_id: str,
+        file_id: str,
+    ) -> bytes:
+        response = self.session.get(
+            (
+                f"{self.base_url}/api/runs/{run_id}"
+                f"/analysis/files/{file_id}"
+            ),
+            timeout=90,
+        )
+        if not response.ok:
+            self._raise(response)
+        return response.content
+
     def get_artifact(
         self,
         *,

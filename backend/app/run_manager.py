@@ -15,6 +15,7 @@ from .agent_graph import (
     graph_interrupts,
 )
 from .models import (
+    AnalystFileInfo,
     AnalystStatus,
     ArtifactInfo,
     ChatMessage,
@@ -45,6 +46,8 @@ class RunRecord:
     analyst_messages: list[ChatMessage] = field(default_factory=list)
     analyst_pending_question: HumanQuestion | None = None
     analyst_error: str | None = None
+    analyst_files: dict[str, AnalystFileInfo] = field(default_factory=dict)
+    analyst_file_bytes: dict[str, bytes] = field(default_factory=dict)
 
     runtime: AgentRuntime | None = None
     created_at: str = field(default_factory=utc_now_iso)
@@ -72,6 +75,7 @@ class RunRecord:
         self,
         role: str,
         content: str,
+        files: list[AnalystFileInfo] | None = None,
     ) -> None:
         with self.lock:
             self.analyst_messages.append(
@@ -79,6 +83,7 @@ class RunRecord:
                     id=str(uuid4()),
                     role=role,
                     content=content,
+                    files=files or [],
                 )
             )
             self.updated_at = utc_now_iso()
@@ -243,8 +248,11 @@ class RunManager:
                 raise ValueError("The analyst has already been started.")
 
             if record.analyst_status == AnalystStatus.FAILED:
+                record.runtime.clear_analysis_outputs()
                 record.runtime.reset_analysis()
                 record.analyst_messages.clear()
+                record.analyst_files.clear()
+                record.analyst_file_bytes.clear()
 
             record.analyst_status = AnalystStatus.RUNNING
             record.analyst_pending_question = None
@@ -355,6 +363,22 @@ class RunManager:
         if content is None:
             raise FileNotFoundError(artifact_name)
         return content
+
+    def get_analysis_file(
+        self,
+        *,
+        run_id: str,
+        file_id: str,
+    ) -> tuple[AnalystFileInfo, bytes]:
+        record = self._get_record(run_id)
+        with record.lock:
+            info = record.analyst_files.get(file_id)
+            content = record.analyst_file_bytes.get(file_id)
+
+        if info is None or content is None:
+            raise FileNotFoundError(file_id)
+
+        return info, content
 
     def delete_run(self, run_id: str) -> None:
         with self._runs_lock:
@@ -554,13 +578,38 @@ class RunManager:
                 record.updated_at = utc_now_iso()
             return
 
+        runtime = record.runtime
+        if runtime is None:
+            raise RuntimeError("Agent runtime is unavailable.")
+
         response = extract_last_message_text(result)
+        downloaded_files = runtime.download_new_analysis_files()
+
+        file_infos: list[AnalystFileInfo] = []
+        file_payloads: dict[str, bytes] = {}
+
+        for downloaded in downloaded_files:
+            file_id = str(uuid4())
+            info = AnalystFileInfo(
+                id=file_id,
+                filename=downloaded["filename"],
+                media_type=downloaded["media_type"],
+                size_bytes=downloaded["size_bytes"],
+            )
+            file_infos.append(info)
+            file_payloads[file_id] = downloaded["content"]
+
         with record.lock:
+            for info in file_infos:
+                record.analyst_files[info.id] = info
+                record.analyst_file_bytes[info.id] = file_payloads[info.id]
+
             record.analyst_messages.append(
                 ChatMessage(
                     id=str(uuid4()),
                     role="assistant",
                     content=response,
+                    files=file_infos,
                 )
             )
             record.analyst_pending_question = None

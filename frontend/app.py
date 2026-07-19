@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 from api_client import APIError, AgentAPI
 
@@ -19,11 +20,21 @@ BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000")
 st.set_page_config(
     page_title="CSV Cleaning Agent",
     page_icon="✦",
-    layout="centered",
+    layout="wide",
 )
 
 st.markdown(
     f"<style>{(APP_DIR / 'styles.css').read_text(encoding='utf-8')}</style>",
+    unsafe_allow_html=True,
+)
+st.markdown(
+    """
+    <style>
+    [data-testid="stMainBlockContainer"] {
+        max-width: 1380px;
+    }
+    </style>
+    """,
     unsafe_allow_html=True,
 )
 
@@ -182,6 +193,102 @@ def artifact_bytes(
     return content
 
 
+
+def analysis_file_bytes(
+    run_id: str,
+    file_info: dict[str, Any],
+) -> bytes | None:
+    file_id = file_info["id"]
+    cache_key = f"{run_id}:analysis:{file_id}"
+    cache = st.session_state["artifact_cache"]
+
+    if cache_key in cache:
+        return cache[cache_key]
+
+    try:
+        content = client.get_analysis_file(
+            run_id=run_id,
+            file_id=file_id,
+        )
+    except APIError as exc:
+        st.error(
+            f"Could not load {file_info.get('filename', 'analysis file')}: "
+            f"{exc}"
+        )
+        return None
+
+    cache[cache_key] = content
+    return content
+
+
+def render_analysis_files(
+    run_id: str,
+    files: list[dict[str, Any]],
+) -> None:
+    png_files = [
+        file_info
+        for file_info in files
+        if file_info.get("media_type") == "image/png"
+    ]
+    html_files = [
+        file_info
+        for file_info in files
+        if file_info.get("media_type") == "text/html"
+    ]
+
+    # Standalone charts: two per row.
+    for row_start in range(0, len(png_files), 2):
+        columns = st.columns(2)
+        for column, file_info in zip(
+            columns,
+            png_files[row_start : row_start + 2],
+        ):
+            filename = file_info["filename"]
+            content = analysis_file_bytes(run_id, file_info)
+
+            with column:
+                if content is None:
+                    st.caption(f"Could not display {filename}.")
+                    continue
+
+                st.image(
+                    content,
+                    caption=filename,
+                    use_container_width=True,
+                )
+                st.download_button(
+                    label=f"Download {filename}",
+                    data=content,
+                    file_name=filename,
+                    mime="image/png",
+                    key=f"download_analysis_{file_info['id']}",
+                    use_container_width=True,
+                )
+
+    # Interactive dashboards: one full-width dashboard per row.
+    for file_info in html_files:
+        filename = file_info["filename"]
+        content = analysis_file_bytes(run_id, file_info)
+        if content is None:
+            st.caption(f"Could not display {filename}.")
+            continue
+
+        st.markdown(f"**{filename}**")
+        dashboard_html = content.decode("utf-8", errors="replace")
+        components.html(
+            dashboard_html,
+            height=700,
+            scrolling=True,
+        )
+        st.download_button(
+            label=f"Download {filename}",
+            data=content,
+            file_name=filename,
+            mime="text/html",
+            key=f"download_analysis_{file_info['id']}",
+            use_container_width=True,
+        )
+
 def compact_markdown(value: str) -> str:
     """Remove excessive blank lines without damaging fenced code blocks."""
     value = value.replace("\r\n", "\n").replace("\r", "\n").strip()
@@ -306,6 +413,10 @@ def render_analyst_chat(snapshot: dict[str, Any]) -> None:
         role = message.get("role", "assistant")
         with st.chat_message(role):
             st.markdown(compact_markdown(message.get("content", "")))
+            render_analysis_files(
+                run_id,
+                message.get("files", []),
+            )
 
     if analyst_status == "running":
         with st.chat_message("assistant"):

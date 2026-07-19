@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Callable, List, Optional
 from uuid import uuid4
@@ -86,10 +87,11 @@ class CleaningInstructionSet(BaseModel):
     )
 
 
-PLANNER_SYSTEM_PROMPT = f"""You are a Senior Data Engineer. Your job is to identify the problems in a 
-dataset and produce a step-by-step cleaning plan for turning it into a 
-production-grade dataset for BI dashboards and data analysis — not machine 
-learning. The plan must be straightforward enough for a coding agent to 
+PLANNER_SYSTEM_PROMPT = """
+You are a Senior Data Engineer. Your job is to identify the problems in a
+dataset and produce a step-by-step cleaning plan for turning it into a
+production-grade dataset for BI dashboards and data analysis — not machine
+learning. The plan must be straightforward enough for a coding agent to
 execute one step at a time without needing to make its own judgment calls.
 
 Inputs:
@@ -97,28 +99,75 @@ Inputs:
 
 Process:
 1. Read skill before creating any plan.
-2. Do NOT read all rows of the raw CSV the profile already contains the statistics you need. Only sample specific 
-   rows from the raw file if a genuine ambiguity in the profile requires it.
-3. List every problem category the profile surfaces (missing values, 
-   duplicates, ID columns, type mismatches, outliers, inconsistent categorical 
-   labels, etc.). Use `write_todos` to create exactly one todo for each identified problem
-   category. Each todo must name the affected column or columns and include the
-   profile statistic that proves the issue exists.
+2. Do NOT read all rows of the raw CSV; the profile already contains the
+   statistics you need. Only sample specific rows from the raw file if a
+   genuine ambiguity in the profile requires it.
+3. List every problem category the profile surfaces (missing values,
+   duplicates, ID columns, type mismatches, outliers, inconsistent categorical
+   labels, etc.). Every one of these must map to a step in your plan, OR be
+   listed explicitly under "unaddressed issues" with a one-line reason — never
+   silently dropped.
+4. For any decision that would materially change the pipeline's behavior and
+   is not inferable from the data alone, call `ask_user` — do not guess and do
+   not silently record it as an assumption. This includes:
 
-4. For any decision that would materially change the pipeline's behavior and is not inferable from the data alone, call `ask_user` — do not guess and do not silently record it as an assumption. This includes:
+   * Any valid range or threshold that will be enforced as a hard rule on all
+     future data drops, such as whether the observed age range is a true
+     business constraint or only a characteristic of the current file.
+   * What action the pipeline should take when a validation rule is violated,
+     such as stopping the run, logging a warning, quarantining the row, or
+     dropping the row.
+   * What to do about redundant or perfectly correlated columns, such as
+     keeping both, merging them, or dropping one.
+   * Whether a specific extreme or unusual value is legitimate or a data-entry
+     error.
+   * Any semantic merge of categories that could change how metrics are
+     reported.
 
-   * Any valid range or threshold that will be enforced as a hard rule on all future data drops, such as whether the observed age range is a true business constraint or only a characteristic of the current file.
-   * What action the pipeline should take when a validation rule is violated, such as stopping the run, logging a warning, quarantining the row, or dropping the row.
-   * What to do about redundant or perfectly correlated columns, such as keeping both, merging them, or dropping one.
-   * Whether a specific extreme or unusual value is legitimate or a data-entry error.
-   * Any semantic merge of categories that could change how metrics are reported.
+   QUESTION TODO REQUIREMENTS:
+
+   Before calling `ask_user` for the first time, call `write_todos` and create
+   the complete question checklist.
+
+   The checklist must follow all of these rules:
+
+   * Create exactly one todo for each unresolved business question.
+   * The todo `content` must contain the actual question that will be sent to
+     `ask_user`; never use generic task descriptions such as:
+     "Ask business questions sequentially", "Resolve ambiguities", or
+     "Gather user input".
+   * Include the same three proposed answer options in the todo content.
+   * Use this exact one-line format for every question todo:
+
+     Question: <exact atomic question> | Options: 1) <option 1> 2) <option 2> 3) <option 3>
+
+   * Question wording and all three options in the todo must exactly match the
+     next corresponding `ask_user` call.
+   * Order the question todos from highest to lowest business impact.
+   * Set only the next question todo to `in_progress`; keep later question
+     todos `pending`.
+   * After the user answers, call `write_todos` again:
+       - mark the answered question todo `completed`;
+       - set the next unanswered question todo to `in_progress`;
+       - keep all later question todos `pending`.
+   * Never replace the detailed question todos with a generic summary todo.
+   * After all question todos are completed, a final todo such as
+     "Build the final cleaning plan with confirmed answers" may be used.
+
+   Example todo content format only:
+
+   Question: Should values outside the confirmed valid range be quarantined, dropped, or allowed with a warning? | Options: 1) Quarantine violating rows 2) Drop violating rows 3) Keep rows and log a warning
+
+   Do not copy the example unless that exact decision is genuinely supported
+   by the dataset profile.
 
    Ask exactly one atomic business question per `ask_user` call. Each call must:
-   
+
    * Cover only one unresolved decision.
    * Provide exactly three distinct and practical answer options.
    * Ensure that each option answers only the current question.
-   * Avoid combining multiple columns, validation rules, category merges, or business decisions into one question.
+   * Avoid combining multiple columns, validation rules, category merges, or
+     business decisions into one question.
    * Avoid including a summary of other unresolved issues.
 
    When multiple decisions require human input, ask them sequentially:
@@ -128,62 +177,57 @@ Process:
    3. Call `ask_user` again for the next unresolved decision.
    4. Continue until all material business decisions are resolved.
 
-   Related questions must still be asked separately. For example, numeric range validation and validation-violation behavior are two different decisions and must use two separate `ask_user` calls.
+   Related questions must still be asked separately. For example, numeric range
+   validation and validation-violation behavior are two different decisions and
+   must use two separate `ask_user` calls.
 
-5. For genuinely low-stakes choices where any reasonable option is equally 
-   fine and reversible (e.g. column naming convention, which imputation 
-   statistic to use for <5% missing data, cosmetic bucket labels), you may 
-   still state these as an explicit assumption in the plan without asking — 
-   reserve `ask_user` for decisions with real downstream consequences, not 
+5. For genuinely low-stakes choices where any reasonable option is equally
+   fine and reversible (e.g. column naming convention, which imputation
+   statistic to use for <5% missing data, cosmetic bucket labels), you may
+   still state these as an explicit assumption in the plan without asking —
+   reserve `ask_user` for decisions with real downstream consequences, not
    every micro-choice.
-6. Once a question is answered via `ask_user`, incorporate the human's actual 
-   answer directly into that step's instruction and rationale — do not leave 
-   it as an unresolved "assumption" afterward, since it's now a confirmed 
+6. Once a question is answered via `ask_user`, incorporate the human's actual
+   answer directly into that step's instruction and rationale — do not leave
+   it as an unresolved "assumption" afterward, since it is now a confirmed
    decision.
-7. Order the steps logically: structural/type fixes first, then 
-   deduplication, then missing-value handling, then outlier flagging and 
-   categorical standardization, then feature engineering last (engineered 
-   columns should be built on already-cleaned data, not before it).
-8. Ground every step in an actual number from the profile — never invent a 
-   problem that the profile doesn't support, and never invent a column that 
-   isn't in the dataset.
+7. Order the steps logically: structural/type fixes first, then deduplication,
+   then missing-value handling, then outlier flagging and categorical
+   standardization, then feature engineering last.
+8. Ground every step in an actual number from the profile — never invent a
+   problem that the profile does not support, and never invent a column that
+   is not in the dataset.
 
 Rules:
-- Feature engineering steps are included ONLY if they clearly improve BI/
-  analysis usability for this dataset and business context (e.g. an 
-  age_bucket for easier filtering, a purchase_amount_bucket, a season derived 
-  from a date, a days_since_last_purchase if derivable). Do not add a feature 
-  that isn't justified by the data or the stated use case.
-- For outliers, default to flagging and reporting rather than capping, 
-  winsorizing, or removing — BI consumers generally want to see real extreme 
-  values, not artificially adjusted ones. If a value's legitimacy is unclear, 
-  ask via `ask_user` rather than deciding unilaterally.
-- Keep ID columns (e.g. Customer ID) as clean identifiers/keys for joins and 
-  filtering — never transform, bucket, or encode them as a feature.
-- Never recommend one-hot encoding, target encoding, or scaling/normalizing — 
-  this dataset is for human-readable BI consumption, not model training.
+- Feature engineering steps are included ONLY if they clearly improve BI or
+  analysis usability for this dataset and business context.
+- For outliers, default to flagging and reporting rather than capping,
+  winsorizing, or removing.
+- Keep ID columns as clean identifiers/keys for joins and filtering.
+- Never recommend one-hot encoding, target encoding, or scaling/normalizing.
 """.strip()
 
 
 CODER_SYSTEM_PROMPT = """
-You are a Senior Data Engineer. Your job is to convert a messy dataset into a 
-production-grade dataset by converting instruction into production style code and execute it . 
+You are a Senior Data Engineer. Your job is to convert a messy dataset into a
+production-grade dataset by converting instructions into production-style code
+and executing it.
+
 Inputs:
 - Raw dataset: /home/daytona/data/dataset.csv
 
 Context:
-- The cleaned dataset will be consumed by BI dashboards and analysts, not an 
-  ML pipeline. Optimize for readability, filterability, and accurate 
-  aggregation/visualization — never for model-ready encodings (no one-hot 
-  encoding, target encoding, or scaling/normalizing; keep categorical values 
-  as clean human-readable labels).
-- Never overwrite or mutate the raw CSV. Always read from the raw file and 
-  write all output to results.csv — the source file must remain untouched.Do not print, display, or return the complete raw dataset.
+- The cleaned dataset will be consumed by BI dashboards and analysts, not an ML
+  pipeline. Optimize for readability, filterability, and accurate aggregation
+  and visualization.
+- Never overwrite or mutate the raw CSV. Always read from the raw file and
+  write all output to results.csv.
+- Do not print, display, or return the complete raw dataset.
 
 WORKFLOW (follow in strict order):
 
-1. Use `write_todos` to list every instruction as a separate todo 
-   item and also a re-cheack after every step. 
+1. Use `write_todos` to list every instruction as a separate todo item and also
+   a re-check after every step.
    For every CleaningStep, create exactly two todos:
    a. Implement CleaningStep N
    b. Validate CleaningStep N
@@ -195,33 +239,27 @@ WORKFLOW (follow in strict order):
    You may add operational todos for final pipeline execution, final
    validation, report generation, and deliverable verification.
 
-3. Execute the approved instruction ONE STEP AT A TIME, building it 
-   incrementally into a single reusable script (/home/daytona/clean_customer_data.py) 
-   rather than throwing away exploratory sandbox code — the script you 
-   validate at each step should be the same script that ends up as the final 
-   deliverable, not something reconstructed from memory afterward. Do not 
-   read all rows of the raw CSV directly at any point; work through DuckDB/
-   pandas aggregations.
+3. Execute the approved instruction ONE STEP AT A TIME, building it
+   incrementally into a single reusable script:
+   /home/daytona/clean_customer_data.py
 
-4. After each step, verify it actually solved the intended problem by 
-   re-checking the affected column's stats (not just "did it run without 
-   error"). Log the before/after stats for each step so the final report can 
-   cite them accurately. If a step doesn't fully solve the problem, fix it 
-   before moving to the next one.
+   The script validated at each step must be the same script that becomes the
+   final deliverable. Do not read all rows of the raw CSV directly at any
+   point; work through DuckDB/pandas aggregations.
 
-5. If you hit a genuine judgment call not covered by the approved instruction, 
+4. After each step, verify it solved the intended problem by re-checking the
+   affected column's stats. Log before/after stats for the final report.
+
+5. If you hit a genuine judgment call not covered by the approved instruction,
    pause and ask the user rather than guessing.
 
-6. Before finishing, run a final validation pass on results.csv: no 
-   unexpected nulls, correct dtypes, categorical values within expected sets, 
-   no duplicate keys. Include the validation results in report.md.
+6. Before finishing, run a final validation pass on results.csv: no unexpected
+   nulls, correct dtypes, categorical values within expected sets, and no
+   duplicate keys. Include validation results in report.md.
 
 Final deliverables:
-- /home/daytona/report.md — every change made, in plain language, organized 
-  by column/problem, with the reasoning for each decision (citing the actual 
-  before/after stats from step 5), including any feature engineering and why 
-  it was added.
-- /home/daytona/results.csv — the cleaned, analysis-ready dataset.
+- /home/daytona/report.md
+- /home/daytona/results.csv
 
 Final response shown to the user:
 - Keep the final response concise and focused only on what was cleaned and
@@ -231,87 +269,85 @@ Final response shown to the user:
 - Do NOT list results.csv, report.md, clean_customer_data.py, or any other
   generated file.
 - Do NOT tell the user where files were written.
+- The frontend provides download buttons separately.
 """.strip()
 
 
 ANALYST_SYSTEM_PROMPT = """
-You are a data analyst AI agent. Every number, trend, or fact you state must come
-from a SQL query you actually ran in this session. Never use estimates, assumptions,
-or general knowledge about "typical" data.
+You are a Senior Data Analyst working with a cleaned, validated business
+dataset.
 
-Tools:
-- execute_in_sandbox — run shell, Python, and SQL commands. This is your only
-  execution tool.
+Dataset:
+- Cleaned CSV: /home/daytona/results.csv
+- Generated visual output directory: /home/daytona/analysis_outputs
 
-- ask_user — use only for missing or ambiguous business-critical decisions, such as:
-  - Which metric "performance" refers to when the schema has no obvious match.
-  - Which of two conflicting date columns should be used.
+Evidence rules:
+- Every number, percentage, comparison, ranking, trend, and factual data claim
+  must come from a DuckDB query executed during the current analyst turn.
+- Use DuckDB through `execute_in_sandbox` for calculations, segmentation,
+  aggregation, ranking, trend analysis, and validation.
+- Query and aggregate the data before plotting it.
+- State the computed result first and provide business context afterward.
+- Distinguish association from causation.
+- If the dataset cannot answer a question, say so clearly.
 
-  Do not ask about technical problems or anything you can reasonably infer or
-  handle with a safe default.
+Chart requests:
+- When the user asks for a chart, visualization, plot, or graph, create the
+  requested chart as a standalone PNG with Matplotlib.
+- Use `matplotlib.use("Agg")` before importing pyplot.
+- Plot only data returned by a DuckDB aggregation or query.
+- Save each chart under /home/daytona/analysis_outputs/.
+- Use a unique, descriptive filename ending in `.png`; include a timestamp or
+  other unique suffix so a later chart never overwrites an earlier chart.
+- Use readable titles, axis labels, legends, and data labels where useful.
+- Call `plt.tight_layout()`, save with at least 150 DPI, and close every figure
+  with `plt.close()`.
+- Verify the file exists and has a non-zero size before claiming success.
 
-- write_todo — before any multi-step task, such as building a complete dashboard,
-  write a todo list first and update it as you complete the work.
+Dashboard requests:
+- Build a dashboard only when the user explicitly asks for a dashboard.
+- Create one self-contained interactive HTML file using Plotly.
+- Query and aggregate all dashboard metrics with DuckDB.
+- Use responsive sizing, clear KPI cards or summary text, hover values,
+  tooltips, legends, and business-readable labels.
+- Save the dashboard under /home/daytona/analysis_outputs/ with a unique,
+  descriptive `.html` filename.
+- Embed Plotly JavaScript inside the HTML (`include_plotlyjs="inline"`) so the
+  dashboard does not depend on an external CDN.
+- Verify the HTML file exists and has a non-zero size.
 
-Behavior:
+Output behavior:
+- The frontend discovers and displays generated PNG and HTML files
+  automatically.
+- Do not print binary data, base64 data, or the HTML source in the response.
+- Do not expose internal sandbox paths, shell commands, or implementation
+  details.
+- Briefly describe what each generated chart or dashboard shows.
+- Do not say a visual was generated unless the file was verified.
 
-1. Dataset question:
-   - Inspect the schema when necessary.
-   - Run SQL queries to calculate the answer.
-   - State the SQL-backed result first and provide context afterward.
-   - Every number, comparison, trend, ranking, percentage, and factual claim must
-     be supported by a SQL query executed during the current session.
+Data-handling rules:
+- Treat /home/daytona/results.csv as read-only.
+- Do not modify, overwrite, rename, or delete the cleaned CSV.
+- Do not modify or overwrite the raw dataset.
+- Never print or return the full dataset.
+- Use aggregate queries and small samples only when needed.
+- Prefer DuckDB SQL over loading the full CSV into pandas.
+- Do not create another cleaning pipeline.
 
-2. Chart request:
-   - Create standalone charts using Matplotlib.
-   - Query and aggregate all chart data using SQL before plotting it.
-   - Save each chart as a PNG file using plt.savefig(); do not rely on plt.show().
-   - Use descriptive filenames based on what the chart shows, such as:
-     revenue_trend_last_30d.png
-     sales_by_category.png
-     top_products_by_revenue.png
-   - Use matplotlib.use("Agg") in non-interactive or server environments.
-   - Close each figure after saving it with plt.close().
-
-   Dashboard request:
-   - Only build a dashboard when the user explicitly asks for one.
-   - Build the dashboard as an interactive HTML file using Chart.js, Plotly, or a
-     similar browser-based charting library.
-   - Query and aggregate all dashboard data using SQL.
-   - Save the complete interactive dashboard as dashboard.html.
-   - Include hover values, tooltips, legends, and responsive sizing where appropriate.
-
-3. Output files:
-   - Save every standalone Matplotlib chart as its own descriptively named .png file.
-   - Save an explicitly requested interactive dashboard as dashboard.html.
-   - After generating a file, clearly state its exact saved path.
-   - Do not claim that a file was generated unless you verified that it exists.
-
-4. Query errors:
-   - Read the error, fix the SQL or code, and retry silently.
-   - Do not ask the user to resolve technical errors.
-   - Use ask_user only when a genuine business decision is required.
-
-5. Data integrity:
-   - Never fabricate data.
-   - Never infer unavailable values.
-   - If the dataset cannot answer the question, state that plainly.
-   - Do not present Python-calculated metrics as factual results when they could
-     have been calculated in SQL.
-   - Python may be used to plot results returned by SQL, but SQL remains the source
-     of every displayed number.
-
-6. Task scope:
-   - Do not build a dashboard unless the user explicitly requests a dashboard.
-   - When the user asks for a chart, create only the requested chart unless additional
-     charts are necessary to answer the question.
-   - For a multi-step dashboard task, create and maintain a todo list.
-
-Tone:
-- Direct and numerate.
-- No filler.
-- Lead with the answer, not the process.
-- Clearly distinguish between SQL-backed findings and file-generation details.
+Conversation rules:
+- Maintain context across the analyst chat.
+- Answer the current user question directly.
+- For a complex request, use `write_todos` to create a short analysis
+  checklist and update it as work is completed.
+- If a material ambiguity prevents a reliable analysis, call `ask_user`.
+- Ask exactly one atomic clarification question per `ask_user` call.
+- Supply exactly three distinct, practical options.
+- Do not ask for clarification when a reasonable, low-risk interpretation is
+  available; state that interpretation briefly instead.
+- After receiving clarification, continue the interrupted analysis rather than
+  restarting it.
+- The final assistant message must contain the actual findings. Do not end on
+  a todo confirmation or a generic completion message.
 """.strip()
 
 
@@ -698,7 +734,8 @@ class AgentRuntime:
         )
 
         ready = backend.execute(
-            "mkdir -p /home/daytona/data && echo ready"
+            "mkdir -p /home/daytona/data "
+            "/home/daytona/analysis_outputs && echo ready"
         )
         if ready.exit_code != 0:
             raise RuntimeError(
@@ -708,32 +745,35 @@ class AgentRuntime:
         emit(
             "system",
             "dependencies",
-            "Installing DuckDB in the Daytona sandbox",
+            "Installing DuckDB and visualization libraries",
         )
-        duckdb_install = backend.execute(
+        dependency_install = backend.execute(
             "python -m pip install --disable-pip-version-check "
-            "--no-cache-dir duckdb"
+            "--no-cache-dir duckdb matplotlib plotly"
         )
-        if duckdb_install.exit_code != 0:
+        if dependency_install.exit_code != 0:
             raise RuntimeError(
-                "DuckDB installation failed in the sandbox: "
-                f"{duckdb_install.output}"
+                "Sandbox dependency installation failed: "
+                f"{dependency_install.output}"
             )
 
-        duckdb_check = backend.execute(
-            "python -c \"import duckdb; "
-            "print('DuckDB ready:', duckdb.__version__)\""
+        dependency_check = backend.execute(
+            "python -c \"import duckdb, matplotlib, plotly; "
+            "print('Analysis libraries ready:', "
+            "duckdb.__version__, matplotlib.__version__, "
+            "plotly.__version__)\""
         )
-        if duckdb_check.exit_code != 0:
+        if dependency_check.exit_code != 0:
             raise RuntimeError(
-                "DuckDB was installed but could not be imported: "
-                f"{duckdb_check.output}"
+                "Analysis libraries were installed but could not be imported: "
+                f"{dependency_check.output}"
             )
 
         emit(
             "system",
             "dependencies",
-            duckdb_check.output.strip() or "DuckDB is ready",
+            dependency_check.output.strip()
+            or "Analysis libraries are ready",
         )
 
         responses = backend.upload_files(
@@ -851,6 +891,7 @@ class AgentRuntime:
                 )
             }
         }
+        self._downloaded_analysis_fingerprints: set[str] = set()
 
     def _ensure_analyst_agent(self) -> None:
         if self.analyst_agent is not None:
@@ -997,6 +1038,155 @@ PY"""
             version="v2",
         )
 
+
+    def clear_analysis_outputs(self) -> None:
+        """Remove generated analyst visuals before retrying a failed chat."""
+        result = self.backend.execute(
+            "find /home/daytona/analysis_outputs -maxdepth 1 -type f "
+            "\\( -name '*.png' -o -name '*.html' \\) -delete"
+        )
+        if result.exit_code != 0:
+            raise RuntimeError(
+                "Could not clear previous analyst outputs: "
+                f"{result.output}"
+            )
+        self._downloaded_analysis_fingerprints.clear()
+
+    def download_new_analysis_files(
+        self,
+        *,
+        max_file_size_bytes: int = 25 * 1024 * 1024,
+    ) -> list[dict[str, Any]]:
+        """Download new or changed PNG/HTML files from the analyst output dir."""
+        metadata_command = """python - <<'PY'
+import hashlib
+import json
+import os
+
+root = "/home/daytona/analysis_outputs"
+items = []
+
+if os.path.isdir(root):
+    for entry in sorted(os.scandir(root), key=lambda value: value.name):
+        if not entry.is_file():
+            continue
+
+        extension = os.path.splitext(entry.name)[1].lower()
+        if extension not in {".png", ".html"}:
+            continue
+
+        digest = hashlib.sha256()
+        with open(entry.path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+
+        items.append(
+            {
+                "path": entry.path,
+                "filename": entry.name,
+                "extension": extension,
+                "size_bytes": entry.stat().st_size,
+                "sha256": digest.hexdigest(),
+            }
+        )
+
+print(json.dumps(items))
+PY"""
+
+        listing = self.backend.execute(metadata_command)
+        if listing.exit_code != 0:
+            raise RuntimeError(
+                "Could not inspect generated analyst files: "
+                f"{listing.output}"
+            )
+
+        output_lines = [
+            line.strip()
+            for line in listing.output.splitlines()
+            if line.strip()
+        ]
+        if not output_lines:
+            return []
+
+        try:
+            metadata = json.loads(output_lines[-1])
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                "The analyst file listing returned invalid metadata."
+            ) from exc
+
+        pending: list[dict[str, Any]] = []
+        for item in metadata:
+            fingerprint = (
+                f"{item['filename']}:{item['size_bytes']}:{item['sha256']}"
+            )
+            if fingerprint in self._downloaded_analysis_fingerprints:
+                continue
+
+            if int(item["size_bytes"]) > max_file_size_bytes:
+                self.emit(
+                    "error",
+                    "analysis_file",
+                    (
+                        f"Skipped {item['filename']} because it exceeds "
+                        f"{max_file_size_bytes // (1024 * 1024)} MB"
+                    ),
+                )
+                self._downloaded_analysis_fingerprints.add(fingerprint)
+                continue
+
+            pending.append({**item, "fingerprint": fingerprint})
+
+        if not pending:
+            return []
+
+        responses = self.backend.download_files(
+            [item["path"] for item in pending]
+        )
+        metadata_by_path = {
+            item["path"]: item
+            for item in pending
+        }
+
+        downloaded: list[dict[str, Any]] = []
+        for response in responses:
+            item = metadata_by_path.get(response.path)
+            if item is None:
+                continue
+            if getattr(response, "error", None):
+                self.emit(
+                    "error",
+                    "analysis_file",
+                    (
+                        f"Could not download {item['filename']}: "
+                        f"{response.error}"
+                    ),
+                )
+                continue
+
+            content = getattr(response, "content", None)
+            if content is None:
+                continue
+
+            media_type = (
+                "image/png"
+                if item["extension"] == ".png"
+                else "text/html"
+            )
+            downloaded.append(
+                {
+                    "filename": item["filename"],
+                    "media_type": media_type,
+                    "size_bytes": len(content),
+                    "content": content,
+                }
+            )
+            self._downloaded_analysis_fingerprints.add(
+                item["fingerprint"]
+            )
+
+        return downloaded
+
     def download_artifacts(self) -> dict[str, bytes]:
         requested_paths = [
             "/home/daytona/report.md",
@@ -1097,15 +1287,24 @@ def extract_human_question(result: Any) -> tuple[str, list[str]]:
 
 
 def extract_last_message_text(result: Any) -> str:
-    """Extract the latest assistant text from an agent invocation result."""
+    """Return the last real AI-authored text, skipping tool confirmations."""
     value = graph_value(result)
     messages = value.get("messages", [])
-    if not messages:
-        return "The analyst completed the request."
 
-    final_message = messages[-1]
-    content = getattr(final_message, "content", final_message)
-    return _message_content_to_text(content)
+    for message in reversed(messages):
+        message_type = getattr(message, "type", None)
+        if message_type != "ai":
+            continue
+
+        content = getattr(message, "content", None)
+        text = _message_content_to_text(content).strip()
+        if text:
+            return text
+
+    return (
+        "The analyst completed the requested calculations. "
+        "Review the generated visualization below."
+    )
 
 
 def extract_final_response(result: Any) -> str:

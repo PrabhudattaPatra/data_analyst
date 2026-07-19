@@ -232,6 +232,40 @@ def answer_analysis_question(
         ) from exc
 
 
+@app.get("/api/runs/{run_id}/analysis/files/{file_id}")
+def download_analysis_file(
+    run_id: str,
+    file_id: str,
+) -> StreamingResponse:
+    try:
+        info, content = manager.get_analysis_file(
+            run_id=run_id,
+            file_id=file_id,
+        )
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Run not found.",
+        ) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Analysis file not found.",
+        ) from exc
+
+    safe_filename = info.filename.replace('"', "")
+    return StreamingResponse(
+        BytesIO(content),
+        media_type=info.media_type,
+        headers={
+            "Content-Disposition": (
+                f'inline; filename="{safe_filename}"'
+            ),
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @app.get("/api/runs/{run_id}/artifacts/{artifact_name}")
 def download_artifact(
     run_id: str,

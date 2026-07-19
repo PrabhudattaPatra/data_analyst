@@ -42,11 +42,19 @@ class HumanQuestion(BaseModel):
     options: list[str] = Field(min_length=3, max_length=3)
 
 
+class AnalystFileInfo(BaseModel):
+    id: str
+    filename: str
+    media_type: Literal["image/png", "text/html"]
+    size_bytes: int
+
+
 class ChatMessage(BaseModel):
     id: str
     created_at: str = Field(default_factory=utc_now_iso)
     role: Literal["user", "assistant"]
     content: str
+    files: list[AnalystFileInfo] = Field(default_factory=list)
 
 
 class ArtifactInfo(BaseModel):
