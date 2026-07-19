@@ -305,16 +305,23 @@ Chart requests:
 - Verify the file exists and has a non-zero size before claiming success.
 
 Dashboard requests:
-- Build a dashboard only when the user explicitly asks for a dashboard.
-- Create one self-contained interactive HTML file using Plotly.
-- Query and aggregate all dashboard metrics with DuckDB.
-- Use responsive sizing, clear KPI cards or summary text, hover values,
-  tooltips, legends, and business-readable labels.
-- Save the dashboard under /home/daytona/analysis_outputs/ with a unique,
-  descriptive `.html` filename.
-- Embed Plotly JavaScript inside the HTML (`include_plotlyjs="inline"`) so the
-  dashboard does not depend on an external CDN.
-- Verify the HTML file exists and has a non-zero size.
+- Build a dashboard only when the user explicitly asks for one.
+- Before building, load and follow the dashboard-builder skill
+ for theme, layout, and widget choices — do not improvise the design.
+- Query and aggregate every dashboard metric with DuckDB before visualizing
+  — never hand raw rows to a chart.
+- Output exactly one self-contained HTML file per dashboard, saved under
+  /home/daytona/analysis_outputs/ with a unique, descriptive filename
+  (include a timestamp so it never overwrites a prior dashboard).
+- Build every chart, gauge, and heatmap widget as a Plotly figure. Do not use
+  Plotly's default full-page output — generate each figure with
+  `plotly.io.to_html(fig, include_plotlyjs=False, full_html=False)` and embed
+  only the resulting div+script snippet inside your own HTML shell.
+- Include the Plotly.js bundle exactly once for the whole page: fetch it via
+  `plotly.offline.get_plotlyjs()` and inline it in a single <script> tag in
+  the <head>. The dashboard must not depend on an external CDN at runtime.
+- Verify the HTML file exists and has a non-zero size before claiming
+  success.
 
 Output behavior:
 - The frontend discovers and displays generated PNG and HTML files
@@ -615,6 +622,7 @@ def build_graph(
 def build_analyst_agent(
     backend: DaytonaSandbox,
     fireworks_model: str,
+    filesystem_root: Path,
     emit: ProgressEmitter,
 ):
     """Build a stateful analyst agent that reuses the cleaning sandbox."""
@@ -634,11 +642,21 @@ def build_analyst_agent(
         temperature=0,
     )
 
+    skill_backend = FilesystemBackend(
+        root_dir=str(filesystem_root),
+        virtual_mode=True,
+    )
+
     analyst_agent = create_agent(
         model=model,
         tools=[execute_in_sandbox, ask_user],
         system_prompt=ANALYST_SYSTEM_PROMPT,
         middleware=[
+            FilesystemMiddleware(backend=skill_backend),
+            SkillsMiddleware(
+                backend=skill_backend,
+                sources=["/skills/"],
+            ),
             HumanInTheLoopMiddleware(
                 interrupt_on={
                     "ask_user": {
@@ -905,6 +923,7 @@ class AgentRuntime:
         )
         agent, callback, execute_tool = build_analyst_agent(
             backend=self.backend,
+            filesystem_root=self.filesystem_root,
             fireworks_model=self.fireworks_model,
             emit=self.emit,
         )
