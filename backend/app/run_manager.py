@@ -23,6 +23,7 @@ from .models import (
     ProgressEvent,
     RunSnapshot,
     RunStatus,
+    WorkflowMode,
     utc_now_iso,
 )
 from .settings import Settings
@@ -32,6 +33,7 @@ from .settings import Settings
 class RunRecord:
     id: str
     thread_id: str
+    workflow_mode: WorkflowMode
     problem_statement: str
     original_filename: str
     local_csv_path: Path
@@ -93,6 +95,7 @@ class RunRecord:
             return RunSnapshot(
                 id=self.id,
                 thread_id=self.thread_id,
+                workflow_mode=self.workflow_mode,
                 problem_statement=self.problem_statement,
                 original_filename=self.original_filename,
                 status=self.status,
@@ -128,6 +131,7 @@ class RunManager:
         *,
         dataset_bytes: bytes,
         original_filename: str,
+        workflow_mode: WorkflowMode,
     ) -> RunSnapshot:
         """Create the sandbox and upload the CSV before the agent is started."""
         run_id = str(uuid4())
@@ -140,14 +144,23 @@ class RunManager:
         record = RunRecord(
             id=run_id,
             thread_id=thread_id,
+            workflow_mode=workflow_mode,
             problem_statement="",
             original_filename=original_filename,
             local_csv_path=local_csv_path,
         )
+        workflow_label = (
+            "cleaning"
+            if workflow_mode == WorkflowMode.CLEANING
+            else "direct analysis"
+        )
         record.add_event(
             "system",
             "upload",
-            f"Received {original_filename}; preparing its Daytona sandbox",
+            (
+                f"Received {original_filename}; preparing its Daytona "
+                f"sandbox for {workflow_label}"
+            ),
         )
 
         with self._runs_lock:
@@ -168,6 +181,10 @@ class RunManager:
             raise ValueError("A problem statement is required.")
 
         with record.lock:
+            if record.workflow_mode != WorkflowMode.CLEANING:
+                raise ValueError(
+                    "This dataset was uploaded for direct analysis, not cleaning."
+                )
             if record.status != RunStatus.READY:
                 raise ValueError(
                     "The dataset must finish uploading to the sandbox before "
@@ -235,9 +252,19 @@ class RunManager:
         record = self._get_record(run_id)
 
         with record.lock:
-            if record.status != RunStatus.COMPLETED:
+            analysis_ready = (
+                (
+                    record.workflow_mode == WorkflowMode.CLEANING
+                    and record.status == RunStatus.COMPLETED
+                )
+                or (
+                    record.workflow_mode == WorkflowMode.ANALYSIS
+                    and record.status == RunStatus.READY
+                )
+            )
+            if not analysis_ready:
                 raise ValueError(
-                    "Data analysis is available only after cleaning completes."
+                    "The dataset is not ready for data analysis."
                 )
             if record.runtime is None:
                 raise RuntimeError("Agent runtime is unavailable.")
@@ -279,8 +306,18 @@ class RunManager:
             raise ValueError("A chat message is required.")
 
         with record.lock:
-            if record.status != RunStatus.COMPLETED:
-                raise ValueError("The cleaning workflow is not complete.")
+            analysis_ready = (
+                (
+                    record.workflow_mode == WorkflowMode.CLEANING
+                    and record.status == RunStatus.COMPLETED
+                )
+                or (
+                    record.workflow_mode == WorkflowMode.ANALYSIS
+                    and record.status == RunStatus.READY
+                )
+            )
+            if not analysis_ready:
+                raise ValueError("The dataset is not ready for analysis.")
             if record.analyst_status != AnalystStatus.READY:
                 raise ValueError(
                     "The analyst is not ready for a new message."
@@ -409,9 +446,15 @@ class RunManager:
         dataset_bytes: bytes,
     ) -> None:
         try:
+            sandbox_dataset_path = (
+                "/home/daytona/data/dataset.csv"
+                if record.workflow_mode == WorkflowMode.CLEANING
+                else "/home/daytona/results.csv"
+            )
             runtime = AgentRuntime.create(
                 dataset_bytes=dataset_bytes,
                 local_csv_path=str(record.local_csv_path),
+                sandbox_dataset_path=sandbox_dataset_path,
                 thread_id=record.thread_id,
                 filesystem_root=self.settings.filesystem_root,
                 fireworks_model=self.settings.fireworks_model,
@@ -423,10 +466,19 @@ class RunManager:
                 record.status = RunStatus.READY
                 record.updated_at = utc_now_iso()
 
+            ready_message = (
+                "CSV uploaded to Daytona. Add a problem statement to start "
+                "the cleaning agent."
+                if record.workflow_mode == WorkflowMode.CLEANING
+                else (
+                    "Cleaned CSV uploaded to Daytona and ready for the "
+                    "data analyst."
+                )
+            )
             record.add_event(
                 "system",
                 "ready",
-                "CSV uploaded to Daytona. Add a problem statement to start the agent.",
+                ready_message,
             )
         except Exception as exc:
             self._fail(record, exc)

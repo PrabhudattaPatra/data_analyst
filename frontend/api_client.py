@@ -29,9 +29,11 @@ class AgentAPI:
         *,
         filename: str,
         dataset_bytes: bytes,
+        mode: str,
     ) -> dict[str, Any]:
         response = self.session.post(
             f"{self.base_url}/api/uploads",
+            data={"mode": mode},
             files={
                 "dataset": (
                     filename,

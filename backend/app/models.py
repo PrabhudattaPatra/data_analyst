@@ -11,6 +11,11 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+class WorkflowMode(str, Enum):
+    CLEANING = "cleaning"
+    ANALYSIS = "analysis"
+
+
 class RunStatus(str, Enum):
     UPLOADING = "uploading"
     READY = "ready"
@@ -65,6 +70,7 @@ class ArtifactInfo(BaseModel):
 class RunSnapshot(BaseModel):
     id: str
     thread_id: str
+    workflow_mode: WorkflowMode
     problem_statement: str
     original_filename: str
     status: RunStatus

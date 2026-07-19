@@ -6,6 +6,7 @@ from typing import Annotated
 from fastapi import (
     FastAPI,
     File,
+    Form,
     HTTPException,
     Response,
     UploadFile,
@@ -20,6 +21,7 @@ from .models import (
     AnswerRequest,
     RunSnapshot,
     StartRunRequest,
+    WorkflowMode,
 )
 from .run_manager import RunManager
 from .settings import settings
@@ -53,6 +55,7 @@ def health() -> dict[str, str]:
 )
 async def upload_dataset(
     dataset: Annotated[UploadFile, File(...)],
+    mode: Annotated[WorkflowMode, Form()] = WorkflowMode.CLEANING,
 ) -> RunSnapshot:
     """Create a Daytona sandbox and upload the CSV immediately."""
     filename = dataset.filename or "dataset.csv"
@@ -84,6 +87,7 @@ async def upload_dataset(
             manager.upload_dataset,
             dataset_bytes=dataset_bytes,
             original_filename=filename,
+            workflow_mode=mode,
         )
     except Exception as exc:
         raise HTTPException(

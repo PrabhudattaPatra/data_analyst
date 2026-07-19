@@ -715,6 +715,7 @@ class AgentRuntime:
         *,
         dataset_bytes: bytes,
         local_csv_path: str,
+        sandbox_dataset_path: str,
         thread_id: str,
         filesystem_root: Path,
         fireworks_model: str,
@@ -779,7 +780,7 @@ class AgentRuntime:
         responses = backend.upload_files(
             [
                 (
-                    "/home/daytona/data/dataset.csv",
+                    sandbox_dataset_path,
                     dataset_bytes,
                 )
             ]
@@ -797,8 +798,8 @@ class AgentRuntime:
             raise RuntimeError(f"Dataset upload failed: {details}")
 
         listing = backend.execute(
-            "test -f /home/daytona/data/dataset.csv "
-            "&& ls -lh /home/daytona/data/dataset.csv"
+            f"test -f {sandbox_dataset_path!r} "
+            f"&& ls -lh {sandbox_dataset_path!r}"
         )
         if listing.exit_code != 0:
             raise RuntimeError(

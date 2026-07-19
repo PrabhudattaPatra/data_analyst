@@ -33,6 +33,39 @@ st.markdown(
     [data-testid="stMainBlockContainer"] {
         max-width: 1380px;
     }
+
+    /*
+     * This application accepts exactly one CSV. Streamlit may still render a
+     * small "+" control after a file is selected. Hide that add-file control
+     * without hiding the initial Upload button or the selected file's remove
+     * button.
+     */
+    [data-testid="stFileUploader"] button[aria-label="Add file"],
+    [data-testid="stFileUploader"] button[aria-label="Add files"],
+    [data-testid="stFileUploader"] button[title="Add file"],
+    [data-testid="stFileUploader"] button[title="Add files"],
+    [data-testid="stFileUploader"] button:has(
+        svg[data-testid="stIconMaterialAdd"]
+    ) {
+        display: none !important;
+    }
+
+    /*
+     * Structural fallback for Streamlit versions that do not expose an
+     * add-file aria-label. Once a selected-file remove control exists, hide
+     * the dropzone's button, which is the small "+" control in that state.
+     */
+    [data-testid="stFileUploader"]:has(
+        button[aria-label="Remove file"]
+    ) section > button,
+    [data-testid="stFileUploader"]:has(
+        button[aria-label="Delete file"]
+    ) section > button,
+    [data-testid="stFileUploader"]:has(
+        button[title="Remove file"]
+    ) section > button {
+        display: none !important;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -49,6 +82,7 @@ client = get_client(BACKEND_URL)
 
 def initialize_state() -> None:
     defaults = {
+        "workflow_mode": "cleaning",
         "prepared_run_id": None,
         "prepared_snapshot": None,
         "active_run_id": None,
@@ -89,6 +123,7 @@ def reset_app() -> None:
         "artifact_cache",
         "dataset_upload",
         "problem_statement_input",
+        "workflow_selector",
     ):
         st.session_state.pop(key, None)
     st.rerun()
@@ -657,9 +692,15 @@ def file_fingerprint(filename: str, content: bytes) -> str:
     return f"{filename}:{len(content)}:{digest}"
 
 
-def prepare_uploaded_file(uploaded: Any) -> None:
+def prepare_uploaded_file(
+    uploaded: Any,
+    workflow_mode: str,
+) -> None:
     content = uploaded.getvalue()
-    fingerprint = file_fingerprint(uploaded.name, content)
+    fingerprint = (
+        f"{workflow_mode}:"
+        f"{file_fingerprint(uploaded.name, content)}"
+    )
 
     if fingerprint == st.session_state.get("uploaded_file_fingerprint"):
         return
@@ -675,6 +716,7 @@ def prepare_uploaded_file(uploaded: Any) -> None:
             snapshot = client.upload_dataset(
                 filename=uploaded.name,
                 dataset_bytes=content,
+                mode=workflow_mode,
             )
     except APIError as exc:
         st.session_state["upload_error"] = str(exc)
@@ -694,19 +736,47 @@ def render_landing() -> None:
     st.markdown(
         """
         <div class="hero">
-            <div class="hero-kicker">✦ Human-guided data cleaning</div>
-            <h1>CSV Cleaning Agent</h1>
+            <div class="hero-kicker">✦ Human-guided data workflow</div>
+            <h1>CSV Data Agent</h1>
             <p>
-                Upload a dataset, explain the desired outcome, and review any
-                business decisions before the agent creates the cleaned data
-                and audit report.
+                Clean a raw dataset with human-reviewed decisions, or upload
+                an already-cleaned dataset and go directly to analysis,
+                charts, and interactive dashboards.
             </p>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
+    selected_label = st.radio(
+        "Choose a workflow",
+        options=["Data cleaning", "Data analysis"],
+        horizontal=True,
+        key="workflow_selector",
+    )
+    workflow_mode = (
+        "cleaning"
+        if selected_label == "Data cleaning"
+        else "analysis"
+    )
+    st.session_state["workflow_mode"] = workflow_mode
+
     with st.container(border=True):
+        if workflow_mode == "cleaning":
+            st.markdown("### Clean and prepare a raw dataset")
+            uploader_help = (
+                "Selecting a file immediately creates a Daytona sandbox and "
+                "uploads the raw CSV. The cleaning agent starts only after "
+                "you provide a problem statement."
+            )
+        else:
+            st.markdown("### Analyze an already-cleaned dataset")
+            uploader_help = (
+                "Selecting a file immediately creates a Daytona sandbox and "
+                "uploads the CSV as the analyst dataset. The planner and "
+                "cleaning coder are skipped."
+            )
+
         uploaded = st.file_uploader(
             "Upload .csv file",
             type=["csv"],
@@ -714,19 +784,13 @@ def render_landing() -> None:
             key="dataset_upload",
         )
         st.markdown(
-            (
-                '<div class="form-caption">'
-                "Selecting a file immediately creates a Daytona sandbox and "
-                "uploads the CSV. The agent does not start yet."
-                "</div>"
-            ),
+            f'<div class="form-caption">{html.escape(uploader_help)}</div>',
             unsafe_allow_html=True,
         )
 
         if uploaded is not None:
-            prepare_uploaded_file(uploaded)
+            prepare_uploaded_file(uploaded, workflow_mode)
         elif st.session_state.get("prepared_run_id"):
-            # Clearing the uploader also discards the unused sandbox.
             discard_prepared_upload()
 
         snapshot = st.session_state.get("prepared_snapshot")
@@ -740,74 +804,124 @@ def render_landing() -> None:
                 on_click=retry_upload,
             )
         elif snapshot and snapshot.get("status") == "ready":
+            destination = (
+                "cleaning"
+                if workflow_mode == "cleaning"
+                else "direct analysis"
+            )
             st.success(
-                f"{snapshot['original_filename']} is uploaded to Daytona and ready."
+                f"{snapshot['original_filename']} is ready for {destination}."
             )
         elif uploaded is not None:
             st.info("Preparing the uploaded CSV in Daytona.")
-
-        problem_statement = st.text_area(
-            "Problem statement",
-            key="problem_statement_input",
-            placeholder=(
-                "Example: Clean this customer dataset for use in our "
-                "executive BI dashboards."
-            ),
-            height=110,
-        )
 
         upload_ready = bool(
             snapshot
             and snapshot.get("status") == "ready"
             and st.session_state.get("prepared_run_id")
-        )
-        statement_ready = bool(problem_statement.strip())
-        can_start = upload_ready and statement_ready
-
-        submitted = st.button(
-            "Send and start agent",
-            type="primary",
-            use_container_width=True,
-            disabled=not can_start,
-            help=(
-                None
-                if can_start
-                else "Upload a CSV to Daytona and enter a problem statement."
-            ),
+            and snapshot.get("workflow_mode") == workflow_mode
         )
 
-        if submitted:
-            run_id = st.session_state["prepared_run_id"]
-            try:
-                started = client.start_run(
-                    run_id=run_id,
-                    problem_statement=problem_statement.strip(),
-                )
-            except APIError as exc:
-                st.error(f"Could not start the agent: {exc}")
-                return
+        if workflow_mode == "cleaning":
+            problem_statement = st.text_area(
+                "Problem statement",
+                key="problem_statement_input",
+                placeholder=(
+                    "Example: Clean this customer dataset for use in our "
+                    "executive BI dashboards."
+                ),
+                height=110,
+            )
 
-            st.session_state["active_run_id"] = run_id
-            st.session_state["prepared_run_id"] = None
-            st.session_state["prepared_snapshot"] = None
-            st.session_state["last_snapshot"] = started
-            st.session_state["artifact_cache"] = {}
-            st.rerun()
+            statement_ready = bool(problem_statement.strip())
+            can_start = upload_ready and statement_ready
+
+            submitted = st.button(
+                "Send and start cleaning agent",
+                type="primary",
+                use_container_width=True,
+                disabled=not can_start,
+                help=(
+                    None
+                    if can_start
+                    else (
+                        "Upload a CSV to Daytona and enter a problem "
+                        "statement."
+                    )
+                ),
+            )
+
+            if submitted:
+                run_id = st.session_state["prepared_run_id"]
+                try:
+                    started = client.start_run(
+                        run_id=run_id,
+                        problem_statement=problem_statement.strip(),
+                    )
+                except APIError as exc:
+                    st.error(f"Could not start the cleaning agent: {exc}")
+                    return
+
+                st.session_state["active_run_id"] = run_id
+                st.session_state["prepared_run_id"] = None
+                st.session_state["prepared_snapshot"] = None
+                st.session_state["last_snapshot"] = started
+                st.session_state["artifact_cache"] = {}
+                st.rerun()
+        else:
+            submitted = st.button(
+                "Open data analyst",
+                type="primary",
+                use_container_width=True,
+                disabled=not upload_ready,
+                help=(
+                    None
+                    if upload_ready
+                    else "Upload a cleaned CSV to Daytona first."
+                ),
+            )
+
+            if submitted:
+                run_id = st.session_state["prepared_run_id"]
+                try:
+                    started = client.start_analysis(run_id)
+                except APIError as exc:
+                    st.error(f"Could not start the data analyst: {exc}")
+                    return
+
+                st.session_state["active_run_id"] = run_id
+                st.session_state["prepared_run_id"] = None
+                st.session_state["prepared_snapshot"] = None
+                st.session_state["last_snapshot"] = started
+                st.session_state["artifact_cache"] = {}
+                st.rerun()
 
 
 def render_run_header(snapshot: dict[str, Any]) -> None:
-    problem = html.escape(snapshot["problem_statement"])
     filename = html.escape(snapshot["original_filename"])
+    workflow_mode = snapshot.get("workflow_mode", "cleaning")
+
+    if workflow_mode == "analysis":
+        title = "Data analyst workspace"
+        card_label = "Dataset mode"
+        card_text = (
+            "Already-cleaned dataset — planner and cleaning coder skipped"
+        )
+    else:
+        title = "Cleaning agent workspace"
+        card_label = "Problem statement"
+        card_text = snapshot.get("problem_statement", "")
+
     st.markdown(
         f"""
         <div class="run-header">
             <div>
-                <div class="run-title">Agent workspace</div>
+                <div class="run-title">{html.escape(title)}</div>
                 <div class="form-caption">{filename}</div>
             </div>
             <div class="problem-card">
-                <div class="problem-label">Problem statement</div>
-                <div class="problem-text">{problem}</div>
+                <div class="problem-label">{html.escape(card_label)}</div>
+                <div class="problem-text">{html.escape(card_text)}</div>
             </div>
         </div>
         """,
@@ -826,28 +940,75 @@ def live_run_panel(run_id: str) -> None:
         return
 
     st.session_state["last_snapshot"] = snapshot
+    workflow_mode = snapshot.get("workflow_mode", "cleaning")
 
     with st.container(border=True):
         status = snapshot["status"]
-        render_status_chip(status)
-        render_events(snapshot.get("events", []))
 
-        if status == "running":
-            st.caption("Work in progress — this panel refreshes automatically.")
-        elif status == "waiting_for_human":
-            st.caption("The workflow is paused until you answer the question.")
-        elif status == "failed":
-            st.error(snapshot.get("error") or "The agent run failed.")
+        if workflow_mode == "analysis":
+            analyst_status = snapshot.get("analyst_status", "inactive")
+            analyst_label = {
+                "inactive": "Analyst ready",
+                "running": "Analyst working",
+                "ready": "Analyst ready",
+                "waiting_for_human": "Waiting for your answer",
+                "failed": "Analysis failed",
+            }.get(
+                analyst_status,
+                analyst_status.replace("_", " ").title(),
+            )
+
+            chip_class = {
+                "ready": "completed",
+                "waiting_for_human": "waiting",
+                "failed": "failed",
+            }.get(analyst_status, "")
+            st.markdown(
+                (
+                    f'<div class="status-chip {chip_class}">'
+                    '<span class="status-dot"></span>'
+                    f"{html.escape(analyst_label)}"
+                    "</div>"
+                ),
+                unsafe_allow_html=True,
+            )
+
+            render_analyst_chat(snapshot)
+            st.divider()
             st.button(
                 "Start another run",
                 use_container_width=True,
                 on_click=reset_app,
+                key=f"analysis_new_run_{run_id}",
             )
-        elif status == "completed":
-            render_final(snapshot)
+        else:
+            render_status_chip(status)
+            render_events(snapshot.get("events", []))
+
+            if status == "running":
+                st.caption(
+                    "Work in progress — this panel refreshes automatically."
+                )
+            elif status == "waiting_for_human":
+                st.caption(
+                    "The workflow is paused until you answer the question."
+                )
+            elif status == "failed":
+                st.error(snapshot.get("error") or "The agent run failed.")
+                st.button(
+                    "Start another run",
+                    use_container_width=True,
+                    on_click=reset_app,
+                )
+            elif status == "completed":
+                render_final(snapshot)
 
     pending = snapshot.get("pending_question")
-    if status == "waiting_for_human" and pending:
+    if (
+        workflow_mode == "cleaning"
+        and status == "waiting_for_human"
+        and pending
+    ):
         decision_dialog(run_id, pending)
 
     analyst_pending = snapshot.get("analyst_pending_question")
